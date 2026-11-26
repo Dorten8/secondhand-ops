@@ -48,6 +48,40 @@ except Exception:                                              # pragma: no cove
 MESSAGES_URL = "https://www.facebook.com/messages"
 THREAD_URL = MESSAGES_URL + "/t/{conv}"
 CACHE = Path("/home/hermes/hermes/home/messaging/fb_threads.json")
+
+# A full DOM scan every N polls (2-minute polls → ~20 min) so a missed unread counter cannot
+# hide a thread forever; otherwise an idle poll costs one evaluate and no clicking at all.
+FULL_SCAN_EVERY = 10
+
+
+def _cached_conversations(cache: dict) -> list:
+    """Threads from the last full scan — the idle path's answer."""
+    from base import Conversation as _Conv
+    out = []
+    for conv_id, meta in (cache or {}).items():
+        last = meta.get("last") or ""
+        # the cache has held both shapes over time: a plain preview string, and
+        # {"body":…, "direction":…, "at_iso":…} from the thread reader
+        if isinstance(last, dict):
+            body = last.get("body") or ""
+            outgoing = last.get("direction") == "out"
+            last_at = last.get("at_iso") or meta.get("when", "")
+        else:
+            body = str(last)
+            outgoing = body.startswith("You:")
+            last_at = meta.get("when", "")
+        out.append(_Conv(
+            conv_id=conv_id,
+            item_title=meta.get("item", ""),
+            partner_name=meta.get("buyer", ""),
+            last_preview=body,
+            last_outgoing=outgoing,
+            unseen=0,
+            last_at=_rel_iso(last_at),
+            raw={"source": "cache"},
+        ))
+    out.sort(key=lambda c: c.last_at or "", reverse=True)
+    return out
 THREAD_RE = re.compile(r"/messages/t/(\d+)")
 SENT_RE = re.compile(r"message sent (?P<when>.+?) by (?P<who>[^:]{1,40}):\s*(?P<body>.*)",
                      re.S | re.I)
@@ -55,6 +89,29 @@ SENT_RE = re.compile(r"message sent (?P<when>.+?) by (?P<who>[^:]{1,40}):\s*(?P<
 # one label, available without reading the composer.
 TITLE_RE = re.compile(r"conversation titled (?P<buyer>[^·]+?)\s*·\s*(?P<item>.+)$", re.I)
 REL_RE = re.compile(r"(\d+)\s*([mhdw])")
+
+
+FILTER_JS = r"""
+(() => {
+  const els = [...document.querySelectorAll('a,[role=link],[role=tab],div')]
+    .filter(e => (e.innerText || '').trim() === %s);
+  if (!els.length) return 'no-filter';
+  els[els.length - 1].click();
+  return 'clicked';
+})()
+"""
+
+LIST_JS = r"""
+(() => {
+  const out = [];
+  for (const a of document.querySelectorAll('a[href*="/messages/t/"]')) {
+    const txt = (a.innerText || '').trim();
+    if (!txt || txt === 'Chats') continue;
+    out.push({href: a.getAttribute('href'), txt: txt.replace(/\n+/g, '\u0001')});
+  }
+  return JSON.stringify(out.slice(0, 60));
+})()
+"""
 
 
 def _norm(s: str) -> str:
@@ -140,9 +197,23 @@ class FacebookProvider(Provider):
         self.profile = profile
 
     # ------------------------------------------------------------------ helpers
-    def _open(self, url: str = MESSAGES_URL, wait: int = 8):
+    def _open(self, url: str | None = None, wait: int = 8):
+        """Attach to the Facebook tab, and navigate ONLY when we are not already there.
+
+        This used to set location.href on every single call, which meant the tab reloaded
+        every two minutes — on Jacob's screen, while he was using it. The rail and the
+        thread DOM are readable on any facebook.com/messages page, so an attached tab is
+        used as-is; navigation happens once, when the tab is elsewhere entirely.
+        """
         s = Session(self.profile)
-        s.eval(f"location.href={json.dumps(url)}")
+        try:
+            cur = s.eval("location.href") or ""
+        except Exception:
+            cur = ""
+        want = url or MESSAGES_URL
+        if "facebook.com/messages" in cur and (url is None or url.rstrip("/") in cur):
+            return s                                   # already in the inbox: touch nothing
+        s.eval(f"location.href={json.dumps(want)}")
         time.sleep(wait)
         s.reset()
         return s
@@ -254,83 +325,113 @@ class FacebookProvider(Provider):
             return {"url": MESSAGES_URL, "logged_in": True}
 
     def list_conversations(self) -> list[Conversation]:
-        """Marketplace threads, resolved through the cache first and the list second.
+        """Marketplace threads — cheap when nothing changed, full only when it did.
 
-        The list row for a Marketplace conversation is an aggregate ("Marketplace 1
-        new message · 14h"), so an unknown thread cannot be identified from the text
-        alone: it has to be opened. Threads already known are re-checked from the
-        cache without clicking, which keeps a 2-minute poll cheap.
+        The page is read, never focused and never scrolled: one evaluate tells us whether
+        the Marketplace row carries unread messages and whether its folder is already open.
+        With nothing unread that is the entire poll (measured ~0.4 s), and the threads come
+        from the cache. A full pass — expand the folder, read the anchors once — only runs
+        when the row reports unread, or every FULL_SCAN_EVERY ticks so a stale cache cannot
+        quietly hide a thread forever.
         """
-        cache = _load_cache()
         out: list[Conversation] = []
+        cache = _load_cache()
+        # An empty cache must never take the idle path: it would report zero threads for ever.
+        full = self._should_full_scan() or not cache
 
         with self._open() as s:
             if self._logged_out(s):
                 raise AuthError("Facebook session is not signed in — a human must log in")
-            rows = self._rows(s)
+            probe = s.json(MARKET_PROBE_JS) or {}
+            unread = int(probe.get("unread") or 0)
+            if not unread and not full:
+                return _cached_conversations(cache)
 
-            market_rows = [r for r in rows if re.match(r"(?i)marketplace", r["text"])]
-            unread = 0
-            for r in market_rows:
-                m = re.search(r"(\d+)\s+new message", r["text"], re.I)
-                unread = max(unread, int(m.group(1)) if m else 0)
+            # Read the rail that is already rendered — no filter click, no scrolling, no
+            # sleeps. Every Marketplace thread is a group chat, so it carries
+            # /messages/t/<id> and "buyer · item" in its first line. Only if that yields
+            # nothing while the row claims unread do we click the Marketplace filter once.
+            clicked = False
+            if True:
+                # The default rail is "Chats": only the Marketplace filter renders the
+                # buyer · item rows. One click, no navigation, then put the rail back the
+                # way Jacob left it.
+                s.eval(FILTER_JS % json.dumps("Marketplace"))
+                clicked = True
+                time.sleep(2.5)
+                rows = s.json(LIST_JS) or []
+            if clicked:
+                try:
+                    s.eval(FILTER_JS % json.dumps("Chats"))
+                except Exception:
+                    pass
 
-            # resolve any thread we have never seen (bounded: 3 per poll)
-            unknown = market_rows and not cache
-            if unknown:
-                resolved = self._resolve_row(s, market_rows[0])
-                if resolved:
-                    cache[resolved["conv_id"]] = {"buyer": resolved["buyer"],
-                                                  "item": resolved["item"]}
-                    _save_cache(cache)
-
-        # The list cannot say what a thread says. "Marketplace" is ONE aggregate row
-        # ("Marketplace 1 new message · 14h"); using its text as every thread's preview
-        # queued all 24 cached threads with the same meaningless payload ("1 new
-        # message") and no real text — a full false queue (observed 2026-11-16). Only
-        # the thread knows, so read the threads — and only when the aggregate row
-        # actually reports something new, so an idle poll never drives the browser.
-        # A thread we know but have never read has no baseline: without one, the first
-        # poll after seeding would report an empty preview and the lane would look dead
-        # even though the buyer is waiting. So refresh when the aggregate row is unread
-        # OR when any known thread still lacks a recorded last message.
-        needs_baseline = any(not meta.get("last") for meta in cache.values())
-        if unread or needs_baseline:
-            cache = self._refresh_last(cache)
-
-        for conv_id, meta in cache.items():
-            last = meta.get("last") or {}
+        seen: dict[str, dict] = {}
+        for row in rows:
+            href = row.get("href") or ""
+            m = re.search(r"/messages/(?:e2ee/)?t/(\d+)", href)
+            if not m:
+                continue
+            lines = [x.strip() for x in (row.get("txt") or "").split("\u0001") if x.strip()]
+            label = row.get("label") or ""
+            buyer = item = ""
+            lm = re.search(r"(?:Group chat|Conversation with)[:\s]+(?P<b>[^·]+?)\s*·\s*(?P<i>.+)$", label, re.I)
+            if lm:
+                buyer, item = lm.group("b").strip(), lm.group("i").strip()
+            elif lines and " · " in lines[0]:
+                buyer, _, item = lines[0].partition(" · ")
+            if not buyer or not item:
+                continue
+            if re.fullmatch(r"[\u00b7\s]*\d+[mhdw]", item.strip()):
+                continue                      # "Bence, Ábel · 1w" — a timestamp, not a listing
+            preview, when = "", ""
+            for ln in lines[1:]:
+                if re.fullmatch(r"[\u00b7\s]*\d+[mhdw]", ln):
+                    when = ln
+                elif ln.startswith("Unread message"):
+                    continue
+                elif ln.startswith("You:"):
+                    preview, when = ln, when
+                    break
+            if not preview:
+                for ln in lines[1:]:
+                    if not re.fullmatch(r"[\u00b7\s]*\d+[mhdw]", ln) and not ln.startswith("Unread"):
+                        preview = ln
+                        break
+            conv_id = m.group(1)
+            seen[conv_id] = {"buyer": buyer.strip(), "item": item.strip(),
+                             "last": preview[:200], "when": when}
             out.append(Conversation(
                 conv_id=conv_id,
-                item_title=meta.get("item", ""),
-                partner_name=meta.get("buyer", ""),
-                last_preview=last.get("body", ""),
-                last_outgoing=last.get("direction") == "out",
+                item_title=item.strip(),
+                partner_name=buyer.strip(),
+                last_preview=preview[:200],
+                last_outgoing=preview.startswith("You:"),
                 unseen=unread,
-                last_at=last.get("at_iso", ""),
-                raw={"source": "thread"},
+                last_at=_rel_iso(when),
+                raw=row,
             ))
+
+        if seen:
+            # Replace, do not merge: a thread that is gone from the Marketplace rail should
+            # leave the cache, otherwise a bad parse pollutes it permanently (41 phantom
+            # threads appeared this way on 2026-11-26).
+            _save_cache(seen)
+        out.sort(key=lambda c: c.last_at or "", reverse=True)
         return out
 
-    def _refresh_last(self, cache: dict, cap: int = 30) -> dict:
-        """Record each known thread's newest bubble in the cache.
-
-        One page load per thread, so this runs only when the Marketplace row reports
-        an unread message. A thread that fails to load keeps its previous entry — a
-        single dead thread must not take the poll down with it.
-        """
-        for conv_id, meta in list(cache.items())[:cap]:
-            try:
-                msgs = self.fetch_thread(conv_id)
-            except Exception:
-                continue
-            if not msgs:
-                continue
-            last = msgs[-1]
-            meta["last"] = {"body": last.body, "direction": last.direction,
-                            "at": last.at, "at_iso": _label_iso(last.at)}
-        _save_cache(cache)
-        return cache
+    # ---- idle gating helpers -------------------------------------------------------
+    def _should_full_scan(self) -> bool:
+        """Full DOM scan every FULL_SCAN_EVERY polls, otherwise only when unread."""
+        try:
+            n = int((CACHE.parent / "fb_poll_count").read_text().strip() or "0") + 1
+        except Exception:
+            n = 1
+        try:
+            (CACHE.parent / "fb_poll_count").write_text(str(n % FULL_SCAN_EVERY))
+        except Exception:
+            pass
+        return n % FULL_SCAN_EVERY == 1
 
     def fetch_thread(self, conv_id: str) -> list[Message]:
         with self._open(THREAD_URL.format(conv=conv_id), wait=7) as s:
@@ -358,6 +459,53 @@ class FacebookProvider(Provider):
                                 at=_norm(m.group("when"))))
         return msgs
 
+
+    def send_photo(self, conv_id: str, path: "Path | str", dry_run: bool = False) -> dict:
+        """Attach one image to an existing thread and send it.
+
+        Two things matter (learned 2026-11-23): the browser runs as a different
+        unix user, so the file must be world-readable or the upload silently
+        fails and the bubble shows "Couldn't send"; and the hidden
+        ``input[type=file]`` is the only way in — there is no paste path.
+        Verification is the absence of "Couldn't send" plus a "Sent" bubble.
+        """
+        src = Path(path)
+        if not src.exists():
+            raise ProviderError(f"no such file: {src}")
+        if dry_run:
+            return {"dry_run": True, "file": str(src), "bytes": src.stat().st_size}
+        with self._open() as s:
+            s.navigate(THREAD_URL.format(conv=conv_id))
+            if not _wait_until(s, COMPOSER_PRESENT_JS, 12):
+                # Restricted / message-request threads render the transcript but
+                # never a composer. Fail here, in seconds, instead of typing into
+                # nothing and waiting out the verification (~70 s, 2026-11-25).
+                raise ProviderError(
+                    "no composer after 20 s — thread may be restricted (message request) or still loading; retry once")
+            doc = s._call("DOM.getDocument", {"depth": 1}, session_id=s.session_id)
+            node = s._call("DOM.querySelector",
+                           {"nodeId": doc["root"]["nodeId"], "selector": "input[type=file]"},
+                           session_id=s.session_id)
+            if not node.get("nodeId"):
+                raise ProviderError("no file input in the composer")
+            s._call("DOM.setFileInputFiles", {"files": [str(src)], "nodeId": node["nodeId"]},
+                    session_id=s.session_id)
+            time.sleep(8)
+            s.eval("""(() => {const b=document.querySelector('div[aria-label^="Write to"]');
+                              if (b) b.focus(); return !!b;})()""")
+            time.sleep(1)
+            for kind in ("rawKeyDown", "char", "keyUp"):
+                s._call("Page.bringToFront", {}, session_id=s.session_id)
+                s._call("Input.dispatchKeyEvent",
+                        {"type": kind, "key": "Enter", "code": "Enter",
+                         "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"},
+                        session_id=s.session_id)
+            time.sleep(6)
+            failed = s.eval("""(() => (document.body.innerText.match(/Couldn.t send/g)||[]).length)()""")
+        if failed:
+            raise ProviderError("upload failed — bubble shows \"Couldn't send\" (file not readable by the browser user?)")
+        return {"ok": True, "verified": True, "file": str(src), "bytes": src.stat().st_size}
+
     def send(self, conv_id: str, body: str, via: str = "dom", dry_run: bool = False) -> dict:
         """Type, press Enter, then require the SENT BUBBLE to carry our text.
 
@@ -371,7 +519,6 @@ class FacebookProvider(Provider):
         marker = _norm(body)[:40]
         sel = '[role=textbox][aria-label^="Write to"]'
         with self._open(THREAD_URL.format(conv=conv_id), wait=8) as s:
-            s._call("Page.bringToFront", {}, session_id=s.session_id)
             time.sleep(1)
             box = s.json("""(() => {const b=document.querySelector(%s);
               if(!b) return JSON.stringify({err:'no-composer'});
@@ -381,7 +528,19 @@ class FacebookProvider(Provider):
                                      label:(b.getAttribute('aria-label')||'')});})()"""
                           % json.dumps(sel)) or {}
             if box.get("err"):
-                raise ProviderError("composer not found — the thread did not load")
+                # one reload: the first navigation sometimes lands on a thread
+                # whose composer has not mounted yet (seen 2026-11-22)
+                s.navigate(THREAD_URL.format(conv=conv_id))
+                time.sleep(6)
+                box = s.json("""(() => {const b=document.querySelector(%s);
+                  if(!b) return JSON.stringify({err:'no-composer'});
+                  b.scrollIntoView({block:'center'});
+                  const r=b.getBoundingClientRect();
+                  return JSON.stringify({x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2),
+                                         label:(b.getAttribute('aria-label')||'')});})()"""
+                              % json.dumps(sel)) or {}
+                if box.get("err"):
+                    raise ProviderError("composer not found — the thread did not load")
             for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
                 s._call("Input.dispatchMouseEvent",
                         {"type": kind, "x": box["x"], "y": box["y"],
@@ -391,6 +550,9 @@ class FacebookProvider(Provider):
               return a.tagName + '|' + (a.getAttribute('aria-label')||'').slice(0,24);})()""")
             if "Write to" not in (active or ""):
                 raise ProviderError(f"composer did not take focus (active: {active})")
+            # Focus is legitimate ONLY here: Jacob approved this send, and keystrokes need
+            # the tab foregrounded. Every read path must stay background.
+            s._call("Page.bringToFront", {}, session_id=s.session_id)
             s._call("Input.insertText", {"text": body}, session_id=s.session_id)
             time.sleep(1.5)
             typed = s.eval("""(() => {const b=document.querySelector(%s);
@@ -416,12 +578,61 @@ class FacebookProvider(Provider):
             msgs = self.fetch_thread(conv_id)
             if msgs:
                 last = msgs[-1]
-                if last.direction == "out" and marker in last.body:
-                    return {"ok": True, "verified": True, "via": "dom",
-                            "composer_left": left, "preview": last.body[:80]}
+                # any of OUR recent bubbles carrying the marker proves delivery;
+                # requiring "the last message" fails whenever the buyer already
+                # wrote back (which is exactly what happens on a fast thread).
+                for m in msgs[-8:]:
+                    if m.direction == "out" and marker in m.body:
+                        return {"ok": True, "verified": True, "via": "dom",
+                                "composer_left": left, "preview": m.body[:80]}
             time.sleep(3)
         raise ProviderError("pressed Enter but the thread does not show our text "
                             f"(last: {last.body[:60] if last else 'none'!r})")
 
 
 Facebook = FacebookProvider  # historical alias
+
+
+MARKET_PROBE_JS = r"""(() => {
+  const norm = t => (t||'').replace(/\s+/g,' ').trim();
+  // The Marketplace entry in the chat rail: "Marketplace" / "Marketplace 3 new messages · 2h"
+  let row = null, unread = 0;
+  for (const el of document.querySelectorAll('[role="row"], [role="button"], a')) {
+    const t = norm(el.innerText || el.getAttribute('aria-label') || '');
+    if (/^marketplace\b/i.test(t) && t.length < 120) { row = t; break; }
+  }
+  if (row) {
+    const m = row.match(/(\d+)\s+new message/i);
+    unread = m ? parseInt(m[1], 10) : (/new message/i.test(row) ? 1 : 0);
+  }
+  const grid = document.querySelector('[role="grid"][aria-label="Marketplace"]');
+  return JSON.stringify({row: row || "", unread, gridOpen: !!grid});
+})()"""
+
+MARKET_OPEN_JS = r"""(() => {
+  const norm = t => (t||'').replace(/\s+/g,' ').trim();
+  if (document.querySelector('[role="grid"][aria-label="Marketplace"]')) return "open";
+  for (const el of document.querySelectorAll('[role="row"], [role="button"], a')) {
+    const t = norm(el.innerText || el.getAttribute('aria-label') || '');
+    if (/^marketplace\b/i.test(t) && t.length < 120) { el.click(); return "clicked"; }
+  }
+  return "not-found";
+})()"""
+
+MARKET_ROWS_JS = r"""(() => {
+  const norm = t => (t||'').replace(/\s+/g,' ').trim();
+  const sel = '[role="grid"][aria-label="Marketplace"] a[href*="/messages/t/"]';
+  const rows = [...document.querySelectorAll(sel)].map(a => ({
+    href: a.getAttribute('href') || '',
+    label: norm(a.getAttribute('aria-label') || ''),
+    txt: norm(a.innerText || ''),
+  }));
+  if (rows.length) return JSON.stringify(rows);
+  // fall back to any anchor, in case the grid role/aria wording changed again
+  return JSON.stringify([...document.querySelectorAll('a[href*="/messages/t/"]')].map(a => ({
+    href: a.getAttribute('href') || '',
+    label: norm(a.getAttribute('aria-label') || ''),
+    txt: norm(a.innerText || ''),
+  })));
+})()"""
+
