@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import pathlib
 import sys
@@ -75,6 +76,10 @@ def find_row(key: str, ds: str, db_number: str | None, page_id: str | None) -> d
 
 def download(files: list, dest: pathlib.Path) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True)
+    # The browser runs as a different user: a 0700 photos dir (mkdtemp default) makes it
+    # read every file as 0 bytes, and the marketplace then stores blank images with no error.
+    os.chmod(dest, 0o755)
+    os.chmod(dest.parent, 0o755)
     out = []
     for i, f in enumerate(files, 1):
         url = f.get("file", {}).get("url") or f.get("external", {}).get("url")

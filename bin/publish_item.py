@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import pathlib
 import re
@@ -101,6 +102,8 @@ def main() -> None:
     args = ap.parse_args()
 
     workdir = pathlib.Path(tempfile.mkdtemp(prefix=f"item-{args.db_number}-"))
+    # mkdtemp is 0700; the browser (another user) must be able to traverse it to read photos
+    os.chmod(workdir, 0o755)
     payload, payload_path = build_payload(args.db_number, args.category, workdir)
 
     if args.payload_only:

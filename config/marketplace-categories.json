@@ -52,5 +52,22 @@
       "category": "Miscellaneous",
       "condition": "Used - Like New"
     }
+  },
+  "camera": {
+    "postal": "2300",
+    "dba": {
+      "category": {
+        "main": "93",
+        "sub": "3904",
+        "kind": "505"
+      },
+      "condition": "3",
+      "condition_label": "Brugt - men i god stand",
+      "attributes": {}
+    },
+    "fb": {
+      "category": "Miscellaneous",
+      "condition": "Used - Like New"
+    }
   }
 }
