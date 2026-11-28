@@ -47,8 +47,9 @@ URL_FIELD = {"dba": "DBA URL", "fb": "Facebook URL"}
 
 def normalise_url(market: str, url: str) -> str:
     if market == "dba" and "/ad-receipt" in url:
-        ad_id = re.search(r"adId=(\d+)", url).group(1)
-        return f"https://www.dba.dk/recommerce/forsale/item/{ad_id}"
+        ad_id = re.search(r"adId=(\d+)", url)
+        if ad_id:
+            return f"https://www.dba.dk/recommerce/forsale/item/{ad_id.group(1)}"
     return url
 
 
