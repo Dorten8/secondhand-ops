@@ -65,8 +65,12 @@ class FB:
           const scope = %s === 'dialog'
             ? ([...document.querySelectorAll('[role="dialog"]')].pop() || document)
             : document;
-          const leaves = [...scope.querySelectorAll('*')].filter(e =>
-              e.children.length === 0 && (e.innerText || '').trim() === want);
+          // Facebook's category list renders options as wrappers around text spans, so a
+          // strict leaf match finds nothing ("no leaf 'Miscellaneous'"). Take exact-text
+          // matches at any depth, innermost first.
+          const leaves = [...scope.querySelectorAll('*')]
+              .filter(e => (e.innerText || '').trim() === want)
+              .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
           // Facebook keeps hidden copies of nav labels in the DOM; their rect is 0x0.
           // Clicking those is where "clicked at (0,0)" came from.
           const visible = leaves.filter(e => {
@@ -88,6 +92,17 @@ class FB:
             return {"clicked": False, "reason": f"no leaf {text!r}"}
         await self.click_at(rect["x"], rect["y"])
         return {"clicked": True, **rect}
+
+    async def wait_for_combobox(self, label, tries=15):
+        """Poll until the combobox exists. Fixed sleeps race the SPA: the form can be
+        only half-hydrated (2 empty comboboxes, 0 inputs) when a 6 s sleep expires."""
+        js = ("(() => { const cb = [...document.querySelectorAll('[role=\"combobox\"]')]"
+              ".find(c => (c.innerText || '').includes(%s)); return cb ? 1 : 0; })()" % json.dumps(label))
+        for _ in range(tries):
+            if await self.page.eval(js):
+                return True
+            await asyncio.sleep(2)
+        return False
 
     async def open_combobox(self, label):
         finder = """(() => {
@@ -184,12 +199,22 @@ async def run(args):
         print("price:", await fb.type_into(1, str(item["price"])))
         await asyncio.sleep(1.5)
 
+        # Facebook's own category label and condition wording live under "fb" in the
+        # payload; the top-level "category"/"condition" are DBA's numeric path. Reading
+        # the top-level ones here hands Facebook a dict of DBA ids, and the dialog click
+        # fails with "no leaf {'main': '93', ...}".
+        fbmeta = item.get("fb") or {}
+        fb_cat = fbmeta.get("category") or item.get("category")
+        fb_cond = fbmeta.get("condition") or item.get("condition")
+
+        await fb.wait_for_combobox("Category")
         print("category:", await fb.open_combobox("Category"))
-        print(" ->", await fb.click_text(item["category"], scope="dialog"))
+        print(" ->", await fb.click_text(fb_cat, scope="dialog"))
         await asyncio.sleep(2.5)
 
+        await fb.wait_for_combobox("Condition")
         print("condition:", await fb.open_combobox("Condition"))
-        print(" ->", await fb.click_text(item["condition"], scope="dialog"))
+        print(" ->", await fb.click_text(fb_cond, scope="dialog"))
         await asyncio.sleep(2.5)
 
         st = await fb.state()

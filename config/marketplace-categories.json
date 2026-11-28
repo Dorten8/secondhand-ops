@@ -3,10 +3,16 @@
   "mobile_phone": {
     "postal": "2300",
     "dba": {
-      "category": { "main": "93", "sub": "3217", "kind": "39" },
+      "category": {
+        "main": "93",
+        "sub": "3217",
+        "kind": "39"
+      },
       "condition": "2",
       "condition_label": "Som ny - ingen synlige brugsspor",
-      "attributes": { "brand": "Google" }
+      "attributes": {
+        "brand": "Google"
+      }
     },
     "fb": {
       "category": "Mobile phones",
@@ -16,7 +22,11 @@
   "bike": {
     "postal": "2300",
     "dba": {
-      "category": { "main": "93", "sub": "3217", "kind": "39" },
+      "category": {
+        "main": "93",
+        "sub": "3217",
+        "kind": "39"
+      },
       "condition": "2",
       "condition_label": "Brugt - men i god stand",
       "attributes": {}
@@ -24,6 +34,23 @@
     "fb": {
       "category": "Bicycles",
       "condition": "Used - Good"
+    }
+  },
+  "speaker": {
+    "postal": "2300",
+    "dba": {
+      "category": {
+        "main": "93",
+        "sub": "3906",
+        "kind": "53"
+      },
+      "condition": "2",
+      "condition_label": "Som ny - ingen synlige brugsspor",
+      "attributes": {}
+    },
+    "fb": {
+      "category": "Miscellaneous",
+      "condition": "Used - Like New"
     }
   }
 }
