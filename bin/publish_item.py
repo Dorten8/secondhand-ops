@@ -35,11 +35,21 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 
 URL_PATTERNS = {
-    "dba": re.compile(r"https://www\.dba\.dk/recommerce/forsale/item/\d+"),
+    # An ad that publishes straight to the receipt page never shows the /forsale/item URL in
+    # the CLI output, so the run reported FAIL and skipped the Notion write-back even though
+    # the ad existed. The receipt carries adId — normalise it to the public item URL.
+    "dba": re.compile(r"https://www\.dba\.dk/recommerce/(?:forsale/item|order-and-payment/ad-receipt\?adId=)\d+"),
     "fb": re.compile(r"https://www\.facebook\.com/marketplace/item/\d+"),
 }
 CLIS = {"dba": BIN / "dba_publish.py", "fb": BIN / "fb_publish.py"}
 URL_FIELD = {"dba": "DBA URL", "fb": "Facebook URL"}
+
+
+def normalise_url(market: str, url: str) -> str:
+    if market == "dba" and "/ad-receipt" in url:
+        ad_id = re.search(r"adId=(\d+)", url).group(1)
+        return f"https://www.dba.dk/recommerce/forsale/item/{ad_id}"
+    return url
 
 
 def build_payload(db_number: str, category: str, workdir: pathlib.Path) -> tuple[dict, pathlib.Path]:
@@ -65,7 +75,7 @@ def run_marketplace(market: str, payload_path: pathlib.Path, endpoint: str, conf
     return {
         "marketplace": market,
         "ok": res.returncode == 0 and bool(match),
-        "url": match.group(0) if match else None,
+        "url": normalise_url(market, match.group(0)) if match else None,
         "returncode": res.returncode,
     }
 

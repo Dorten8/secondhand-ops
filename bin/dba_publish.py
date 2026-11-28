@@ -192,25 +192,66 @@ class Publisher:
         )
         return await self.page.eval(js)
 
+    async def click_js(self, text: str) -> dict:
+        """Click by calling element.click() inside the shadow tree.
+
+        On the delivery/edit screens the real button ignores synthesized mouse events —
+        'Gem' and 'Opret annoncen' both looked clickable and did nothing, leaving the ad
+        saved with the old values. The DOM click is what DBA's own handler listens for.
+        """
+        return await self.page.eval(
+            "(() => {" + SHADOW_WALK +
+            "  const want = " + json.dumps(text) + ";"
+            "  const el = all.filter(e => /^(W-BUTTON|BUTTON)$/.test(e.tagName)"
+            "      && (e.innerText||'').trim() === want).pop();"
+            "  if (!el) return {clicked:false, reason:'button not found'};"
+            "  el.click();"
+            "  return {clicked:true, tag:el.tagName, text:want};"
+            "})()"
+        )
+
     async def fill(self, args: dict) -> dict:
-        """Fill title, description, price, postal. Targets by name/label, not index."""
+        """Fill title, description, price, postal — and prove the numbers landed.
+
+        The numeric inputs are per-category: the TV category has an extra
+        'Skærmstørrelse' box BEFORE the price, so nums[0]=price wrote 150 into the screen
+        size and left the price empty (live ad: '150 in screen, no price'). Fields are
+        therefore identified by their nearest label text, and the readback is compared to
+        what was asked for so the caller can refuse to publish a half-filled form.
+        """
         return await self.page.eval(
             f"""(() => {{ {SHADOW_WALK}
               const args={json.dumps(args)};
               const set=(el,v)=>{{ const st=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set;
                 st.call(el,v); el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); }};
+              const labelOf=(el)=>{{ let n=el;
+                for(let k=0;k<6&&n;k++){{ n=n.parentElement; if(!n) break;
+                  const t=(n.innerText||'').toLowerCase();
+                  if(t.length<120 && /skærmstørrelse|pris|postnummer/.test(t)) return t; }}
+                return ''; }};
               const ins=all.filter(e=>e.tagName==='INPUT');
               const title=ins.find(i=>i.name==='title');
               if(title) set(title, args.title);
               const nums=ins.filter(i=>i.type==='number');
-              if(nums[0]) set(nums[0], String(args.price));
-              if(nums[1] && args.postal) set(nums[1], String(args.postal));
+              const screen=nums.find(i=>labelOf(i).includes('skærmstørrelse'));
+              const postal=nums.find(i=>labelOf(i).includes('postnummer'));
+              const price=nums.find(i=>i!==screen && i!==postal);
+              if(price) set(price, String(args.price));
+              if(postal && args.postal) set(postal, String(args.postal));
+              if(screen && args.screen_size) set(screen, String(args.screen_size));
               const tas=all.filter(e=>e.tagName==='TEXTAREA');
               const desc=tas.find(t=>(t.placeholder||'').trim()!=='Billedtekst') || tas[tas.length-1];
               if(desc) set(desc, args.description);
               tas.filter(t=>(t.placeholder||'').trim()==='Billedtekst').forEach(t=>{{ if(t.value) set(t,''); }});
+              const num=v=> (v===undefined||v===null) ? null : String(v);
               return {{title:(title||{{}}).value||null, descLen:((desc||{{}}).value||'').length,
-                       price:(nums[0]||{{}}).value||null, postal:(nums[1]||{{}}).value||null}};
+                       price:(price||{{}}).value||null, postal:(postal||{{}}).value||null,
+                       screen:(screen||{{}}).value||null,
+                       expect:{{price:num(args.price), postal:num(args.postal),
+                                screen:num(args.screen_size)}},
+                       ok: (!price || (price.value===String(args.price)))
+                           && (!postal || !args.postal || postal.value===String(args.postal))
+                           && (!screen || !args.screen_size || screen.value===String(args.screen_size))}};
             }})()"""
         )
 
@@ -390,7 +431,13 @@ async def run(args) -> int:
         await asyncio.sleep(6)
 
         pub.log("step 1: text fields")
-        print(" ", await pub.fill(item))
+        filled = await pub.fill(item)
+        print(" ", filled)
+        if isinstance(filled, dict) and filled.get("ok") is False:
+            pub.log(f"REFUSING to continue: numbers did not land {filled.get('expect')}")
+            print("STOP: price/postal/screen size did not match what was asked for")
+            print("shot:", await page.shot("/tmp/dba_number_mismatch.png"))
+            return 2
         await asyncio.sleep(2)
         # the setter alone leaves React's model empty; type both for real
         print("  description typed:", await pub.type_description(item["description"]))
@@ -418,6 +465,9 @@ async def run(args) -> int:
         pub.log("step 2: no shipping")
         print(" ", await pub.click_card("kan ikke sende varen"))
         print(" ", await pub.clicks_by_text("Fortsæt"))
+        if not await pub.wait_for_text("Basis", tries=6):
+            print("  Fortsæt ignored the mouse click — using DOM click")
+            print(" ", await pub.click_js("Fortsæt"))
         print("  package step ready:", await pub.wait_for_text("Basis"))
         print("shot:", await page.shot("/tmp/dba_step3.png"))
 
@@ -440,6 +490,16 @@ async def run(args) -> int:
             u = await page.eval("location.href") or ""
             if "forsale/item/" in u or "ad-receipt" in u:
                 break
+        u = await page.eval("location.href") or ""
+        if not ("forsale/item/" in u or "ad-receipt" in u):
+            # the mouse click is ignored on this screen; the DOM click is what lands
+            print("  no navigation — retrying with DOM click")
+            print(" ", await pub.click_js("Opret annoncen"))
+            for _ in range(12):
+                await asyncio.sleep(2.5)
+                u = await page.eval("location.href") or ""
+                if "forsale/item/" in u or "ad-receipt" in u:
+                    break
         final = await page.eval("location.href")
         print("final url:", final)
         print("shot:", await page.shot("/tmp/dba_published.png"))

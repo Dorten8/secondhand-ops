@@ -69,5 +69,22 @@
       "category": "Miscellaneous",
       "condition": "Used - Like New"
     }
+  },
+  "tv_mount": {
+    "postal": "2300",
+    "dba": {
+      "category": {
+        "main": "93",
+        "sub": "3906",
+        "kind": "62"
+      },
+      "condition": "1",
+      "condition_label": "Helt ny - uåbnet/med prismærke",
+      "attributes": {}
+    },
+    "fb": {
+      "category": "Miscellaneous",
+      "condition": "New"
+    }
   }
 }
