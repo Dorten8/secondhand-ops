@@ -59,37 +59,66 @@ class FB:
         return second if second and "x" in second else first
 
     async def click_text(self, text, scope="document", header_ok=False):
-        """Click the leaf whose trimmed text equals `text`, skipping section headers."""
-        finder = """(() => {
+        """Click an exact-text element, scrolling it into view first.
+
+        The category list is a long scrollable dialog: 'Miscellaneous' sits ~2100 px down,
+        and clicking its unscrolled coordinates lands on empty space with no error. Scroll,
+        wait for the scroll to settle, re-measure, and refuse to click anything that is not
+        actually inside the viewport.
+        """
+        mark = """(() => {
           const want = %s;
           const scope = %s === 'dialog'
             ? ([...document.querySelectorAll('[role="dialog"]')].pop() || document)
             : document;
-          // Facebook's category list renders options as wrappers around text spans, so a
-          // strict leaf match finds nothing ("no leaf 'Miscellaneous'"). Take exact-text
-          // matches at any depth, innermost first.
-          const leaves = [...scope.querySelectorAll('*')]
+          const cands = [...scope.querySelectorAll('*')]
               .filter(e => (e.innerText || '').trim() === want)
               .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
-          // Facebook keeps hidden copies of nav labels in the DOM; their rect is 0x0.
-          // Clicking those is where "clicked at (0,0)" came from.
-          const visible = leaves.filter(e => {
-            const r = e.getBoundingClientRect();
-            return r.width > 2 && r.height > 2;
-          });
-          const usable = (visible.length ? visible : leaves).filter(e => {
-            const aria = (e.getAttribute('aria-label') || '') + ((e.parentElement && e.parentElement.getAttribute('aria-label')) || '');
+          if (!cands.length) return null;
+          const usable = cands.filter(e => {
+            const aria = (e.getAttribute('aria-label') || '') +
+                         ((e.parentElement && e.parentElement.getAttribute('aria-label')) || '');
             return %s ? true : !/^Header /.test(aria);
           });
-          if (!usable.length) return {err: 'not found'};
-          const el = usable[usable.length - 1];
+          const el = (usable.length ? usable : cands)[0];
           el.scrollIntoView({block: 'center'});
-          const r = el.getBoundingClientRect();
-          return {x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)};
+          // the list often scrolls inside its own container, not the window
+          let a = el.parentElement;
+          while (a) {
+            if (a.scrollHeight > a.clientHeight + 10) {
+              const er = el.getBoundingClientRect(), ar = a.getBoundingClientRect();
+              a.scrollTop += (er.top - ar.top) - (ar.height / 2) + (er.height / 2);
+              break;
+            }
+            a = a.parentElement;
+          }
+          window.__fbTarget = el;
+          return true;
         })()""" % (json.dumps(text), json.dumps(scope), "true" if header_ok else "false")
-        rect = await self.rect_of(finder)
+
+        measure = """(() => {
+          const el = window.__fbTarget;
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+                  w: Math.round(r.width), h: Math.round(r.height),
+                  inView: r.top >= 0 && r.bottom <= innerHeight && r.width > 2 && r.height > 2};
+        })()"""
+
+        if not await self.page.eval(mark):
+            return {"clicked": False, "reason": f"no element with text {text!r}"}
+        await asyncio.sleep(0.7)
+        rect = await self.page.eval(measure)
         if not rect:
-            return {"clicked": False, "reason": f"no leaf {text!r}"}
+            return {"clicked": False, "reason": "target vanished"}
+        if not rect.get("inView"):
+            # one more nudge, then give up rather than click blind
+            await self.page.eval("window.__fbTarget && window.__fbTarget.scrollIntoView({block:'center'})")
+            await asyncio.sleep(0.8)
+            rect = await self.page.eval(measure)
+            if not rect or not rect.get("inView"):
+                return {"clicked": False, "reason": f"{text!r} never entered the viewport",
+                        "rect": rect}
         await self.click_at(rect["x"], rect["y"])
         return {"clicked": True, **rect}
 
@@ -192,12 +221,7 @@ async def run(args):
             print("shot:", await page.shot("/tmp/fb_stop.png"))
             return 1
 
-        print("photos:", await fb.upload(item["photos"]))
-        await asyncio.sleep(12)
-
-        print("title:", await fb.type_into(0, item["title"]))
-        print("price:", await fb.type_into(1, str(item["price"])))
-        await asyncio.sleep(1.5)
+        # dropdowns first: changing them re-renders the form and wipes fields set earlier
 
         # Facebook's own category label and condition wording live under "fb" in the
         # payload; the top-level "category"/"condition" are DBA's numeric path. Reading
@@ -216,6 +240,13 @@ async def run(args):
         print("condition:", await fb.open_combobox("Condition"))
         print(" ->", await fb.click_text(fb_cond, scope="dialog"))
         await asyncio.sleep(2.5)
+
+        print("photos:", await fb.upload(item["photos"]))
+        await asyncio.sleep(10)
+
+        print("title:", await fb.type_into(0, item["title"]))
+        print("price:", await fb.type_into(1, str(item["price"])))
+        await asyncio.sleep(1.5)
 
         st = await fb.state()
         print("state:", json.dumps({k: st[k] for k in ("combos", "inputs")}, ensure_ascii=False))
