@@ -79,7 +79,10 @@ def download(files: list, dest: pathlib.Path) -> list[str]:
     # The browser runs as a different user: a 0700 photos dir (mkdtemp default) makes it
     # read every file as 0 bytes, and the marketplace then stores blank images with no error.
     os.chmod(dest, 0o755)
-    os.chmod(dest.parent, 0o755)
+    try:
+        os.chmod(dest.parent, 0o755)   # may be /tmp, which we do not own — best effort
+    except PermissionError:
+        pass
     out = []
     for i, f in enumerate(files, 1):
         url = f.get("file", {}).get("url") or f.get("external", {}).get("url")
