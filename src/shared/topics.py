@@ -31,6 +31,7 @@ TOPICS: dict[str, int] = {
     "todoes": 19,        # task capture
     "personal": 44,      # LOCAL MODEL ONLY — refused unless explicitly overridden
     "development": 45,   # conversations about Hermes itself
+    "housing": 7578,     # room rental: tenant messages, portal replies
 }
 
 # What kind of content belongs where. This is the reviewable part: if a new kind
@@ -42,7 +43,8 @@ ROUTES: dict[str, str] = {
     "unsorted": "inbox",
     "shopping": "gets",
     "price_watch": "gets",
-    "housing": "gets",
+    "tenant_message": "housing",
+    "housing": "housing",
     "academic_jobs": "jobs",
     "task_capture": "todoes",
     "hermes_work": "development",
@@ -57,6 +59,8 @@ ALIASES: dict[str, str] = {
     "marketplace": "inbox",
     "shopping": "gets",
     "deals": "gets",
+    "tenants": "housing",
+    "room": "housing",
     "prices": "gets",
     "unijobs": "jobs",
     "jobs_hunt": "jobs",
